@@ -24,11 +24,180 @@ if ! type "pv" > /dev/null; then
   	apt -y install pv
 fi
 
-mkdir -p /var/tmp/primemover	
+mkdir -p /var/tmp/primemover
+
+# Get the directory where this script is located
+SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
+
+# Source vendor-specific functions
+source "${SCRIPT_DIR}/vendors/serverpilot.sh"
+source "${SCRIPT_DIR}/vendors/runcloud.sh"
+source "${SCRIPT_DIR}/vendors/gridpane.sh"
+source "${SCRIPT_DIR}/vendors/cpanel.sh"
 
 ipaddress=$(curl http://ip4.ident.me 2>/dev/null)
 
 MigrateType=$1
+
+# Logging setup for better troubleshooting
+LOGFILE="/var/tmp/primemover/migration-$(date +%Y%m%d-%H%M%S).log"
+
+LogMessage() {
+	local message="[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+	echo "$message" | tee -a "$LOGFILE"
+}
+
+# Validate GridPane API token
+ValidateGridPaneToken() {
+	if [[ $MigrateType == *"2GP"* ]] || [[ $MigrateType == "GP2GP" ]]; then
+		if [ -z "$gridpanetoken" ]; then
+			echo ""
+			echo "ERROR: GridPane API token is required for GridPane migrations!"
+			echo "Please enter your GridPane API token (found at https://my.gridpane.com/api):"
+			read -r gridpanetoken < /dev/tty
+
+			if [ -z "$gridpanetoken" ]; then
+				echo "ERROR: Cannot proceed without GridPane API token. Exiting..."
+				exit 1
+			fi
+
+			# Test the token with a simple API call
+			LogMessage "Testing GridPane API token..."
+			local test_result=$(curl -s -o /dev/null -w "%{http_code}" "https://my.gridpane.com/api/servers?api_token=$gridpanetoken")
+
+			if [ "$test_result" != "200" ]; then
+				echo "ERROR: GridPane API token appears to be invalid (HTTP $test_result)"
+				echo "Please verify your token at https://my.gridpane.com/api"
+				exit 1
+			fi
+
+			LogMessage "GridPane API token validated successfully"
+
+			# Save token to bash_profile for future use
+			if ! grep -q "export gridpanetoken=" ~/.bash_profile 2>/dev/null; then
+				echo "export gridpanetoken=\"$gridpanetoken\"" >> ~/.bash_profile
+				LogMessage "GridPane token saved to ~/.bash_profile"
+			fi
+		fi
+	fi
+}
+
+# Check available disk space before starting
+CheckDiskSpace() {
+	local path=$1
+	local required_gb=${2:-10}  # Default 10GB minimum
+
+	LogMessage "Checking disk space at $path..."
+
+	local available_kb=$(df "$path" | tail -1 | awk '{print $4}')
+	local available_gb=$((available_kb / 1024 / 1024))
+
+	if [ "$available_gb" -lt "$required_gb" ]; then
+		echo ""
+		echo "WARNING: Low disk space detected!"
+		echo "Available: ${available_gb}GB"
+		echo "Recommended minimum: ${required_gb}GB"
+		echo ""
+		echo "Site packaging creates temporary archives that can be very large."
+		echo "Do you want to continue anyway? (yes/no)"
+		read -r continue_anyway < /dev/tty
+
+		if [[ ! "$continue_anyway" =~ ^[Yy][Ee][Ss]$ ]]; then
+			echo "Migration cancelled due to insufficient disk space."
+			exit 1
+		fi
+	else
+		LogMessage "Disk space OK: ${available_gb}GB available"
+	fi
+}
+
+# Improved error handling with detailed messages
+HandleError() {
+	local error_message=$1
+	local site_name=${2:-"unknown"}
+	local exit_code=${3:-1}
+
+	LogMessage "ERROR: $error_message (Site: $site_name)"
+	echo ""
+	echo "=========================================="
+	echo "ERROR OCCURRED"
+	echo "=========================================="
+	echo "Site: $site_name"
+	echo "Error: $error_message"
+	echo "Check log file: $LOGFILE"
+	echo "=========================================="
+	echo ""
+
+	# Set global error flag
+	y=1
+
+	if [ "$exit_code" -eq 1 ]; then
+		return 1
+	fi
+}
+
+# Poll for remote site readiness instead of fixed sleep
+WaitForRemoteSite() {
+	local remote_ip=$1
+	local site_domain=$2
+	local max_wait=${3:-300}  # Default 5 minutes
+	local elapsed=0
+
+	LogMessage "Waiting for remote site $site_domain to be ready..."
+
+	while [ $elapsed -lt $max_wait ]; do
+		if ssh -n root@$remote_ip "[ -d /var/www/$site_domain/htdocs/wp-content/plugins/nginx-helper ]" 2>/dev/null; then
+			LogMessage "Remote site is ready after ${elapsed} seconds"
+			return 0
+		fi
+
+		sleep 5
+		elapsed=$((elapsed + 5))
+
+		if [ $((elapsed % 30)) -eq 0 ]; then
+			echo "Still waiting for remote site... (${elapsed}s elapsed)"
+		fi
+	done
+
+	HandleError "Timeout waiting for remote site to provision" "$site_domain"
+	return 1
+}
+
+# Verify site after migration
+VerifySiteMigration() {
+	local remote_ip=$1
+	local site_domain=$2
+
+	LogMessage "Verifying migration for $site_domain..."
+
+	# Check if WordPress is installed
+	local wp_check=$(ssh -n root@$remote_ip "cd /var/www/$site_domain/htdocs && wp core is-installed --allow-root 2>&1" 2>&1)
+
+	if [[ $wp_check == *"Error"* ]]; then
+		HandleError "WordPress verification failed on remote site" "$site_domain" 0
+		return 1
+	fi
+
+	# Check if database is accessible
+	local db_check=$(ssh -n root@$remote_ip "cd /var/www/$site_domain/htdocs && wp db check --allow-root 2>&1" 2>&1)
+
+	if [[ $db_check == *"Error"* ]] || [[ $db_check == *"error"* ]]; then
+		HandleError "Database verification failed on remote site" "$site_domain" 0
+		return 1
+	fi
+
+	# Get site URL to confirm
+	local site_url=$(ssh -n root@$remote_ip "cd /var/www/$site_domain/htdocs && wp option get siteurl --allow-root 2>&1" 2>&1)
+
+	LogMessage "Migration verified successfully! Site URL: $site_url"
+	echo ""
+	echo "✓ Migration verified successfully!"
+	echo "  Site: $site_domain"
+	echo "  URL: $site_url"
+	echo ""
+
+	return 0
+}
 
 MeImCounting() {
 	
@@ -116,30 +285,6 @@ CheckWPcli() {
 }
 CheckWPcli
 
-ServerPilotShell() {
-	
-	#Check if ServerPilot API is Installed...
-	if [ -f "/usr/local/bin/serverpilot" ]
-	then
-		echo "ServerPilot API Already Installed!"
-		sed -i 's/printf "%-20s"/printf "%-30s"/g' /usr/local/bin/serverpilot #Fixes the column bleed issue...Just making sure here!
-		source ~/.bash_profile
-	else
-		#install jq
-		sudo apt-get -y install jq
-		curl -sSL https://raw.githubusercontent.com/kodie/serverpilot-shell/master/lib/serverpilot.sh > /usr/local/bin/serverpilot 
-		chmod a+x /usr/local/bin/serverpilot
-		sed -i 's/printf "%-20s"/printf "%-25s"/g' /usr/local/bin/serverpilot #Fixes the column bleed issue...
-		echo "Enter ClientID from ServerPilot Account..."
-		read clientID
-		echo "Enter API Key from ServerPilot Account..."
-		read APIkey
-		printf '\nexport serverpilot_client_id="'$clientID'"\nexport serverpilot_api_key="'$APIkey'"' >> ~/.bash_profile && source ~/.bash_profile
-	fi
-
-}
-
-
 # Check is SSH key present, if not make it so... This currently only applies to migrating IN to GridPane servers... 
 # Disabled by default because while I may be a total egotistical prick I recognize that you're MUCH more likely to be running on a SP or RC node than a GridPane managed box.
 
@@ -207,438 +352,21 @@ DoSSH() {
 
 }
 
-GetSPUserAppDetails() {
-	
-	appholder=word$appnameCOL
-	appname=$(echo ${!appholder})
 
-	runholder=word$runtimeCOL
-	php=$(echo ${!runholder})
 
-	appidhold=word$appidCOL
-	appid=$(echo ${!appidhold})
 
-	serverhold=word$serveridCOL
-	serverid=$(echo ${!serverhold})
 
-	datehold=word$datecreatedCOL
-	datecreated=$(echo ${!datehold})
 
-	userhold=word$sysuserCOL
-	sysuserid=$(echo ${!userhold})
 
-	echo ""
-	echo ""
-	echo "Application Name/Folder is $appname"
-	echo "PHP Version is $php"
-	echo "User ID is $sysuserid"
-	serverpilot sysusers $sysuserid > /var/tmp/primemover/source-user-name.txt
 
-	serverCOL=$(awk -v name='serverid' '{for (i=1;i<=NF;i++) if ($i==name) print i; exit}' /var/tmp/primemover/source-user-name.txt)
-	#echo "serverid Column is $serverCOL"
 
-	usernameCOL=$(awk -v name='name' '{for (i=1;i<=NF;i++) if ($i==name) print i; exit}' /var/tmp/primemover/source-user-name.txt)
-	#echo "UserName Column is $usernameCOL"
 
-	userIDCOL=$(awk -v name='id' '{for (i=1;i<=NF;i++) if ($i==name) print i; exit}' /var/tmp/primemover/source-user-name.txt)
-	#echo "UserID Column is $userIDCOL"
 
-	sed '1d' /var/tmp/primemover/source-user-name.txt > /var/tmp/primemover/tmpfile; mv /var/tmp/primemover/tmpfile /var/tmp/primemover/source-user-name.txt
 
-	if [ $usernameCOL -eq 1 ] 
-	then
-		currentuser=$(awk '{print $1}' /var/tmp/primemover/source-user-name.txt)
-	elif [ $usernameCOL -eq 2 ]
-	then
-		currentuser=$(awk '{print $2}' /var/tmp/primemover/source-user-name.txt)
-	else
-		currentuser=$(awk '{print $3}' /var/tmp/primemover/source-user-name.txt)
-	fi
 
-	currentuser=$(echo $currentuser|tr -d '\n')
-	echo "System User Name for this App is $currentuser"
 
-}
 
-PushToSP() {
-	
-	#echo "Creating New System User $currentuser on Target Server $targetserver..."
-	
-	targetID=$(serverpilot find servers lastaddress=$targetserver id)
-  
-	if [[ $currentuser == "serverpilot" ]]
-	then
-		echo "Default serverpilot user already exists on remote system..."
-		serverpilot find sysusers serverid=$targetID > /var/tmp/primemover/new-server-users.txt
-		sed -r -n -e /$currentuser/p /var/tmp/primemover/new-server-users.txt > /var/tmp/primemover/new-user-details.txt
 
-		newuserIDCOL=$(awk -v name='id' '{for (i=1;i<=NF;i++) if ($i==name) print i; exit}' /var/tmp/primemover/new-server-users.txt)
-		#echo "New User ID Column is $newuserIDCOL"
-
-		if [[ $newuserIDCOL -eq 1 ]] 
-		then
-			newuserID=$(awk '{print $1}' /var/tmp/primemover/new-user-details.txt)
-		elif [[ $newuserIDCOL -eq 2 ]]
-		then
-			newuserID=$(awk '{print $2}' /var/tmp/primemover/new-user-details.txt)
-		else
-			newuserID=$(awk '{print $3}' /var/tmp/primemover/new-user-details.txt)
-		fi
-	else
-		
-		MakeSPUser
-	
-	fi
-
-	echo "Packaging up site..."
-	
-	#TARBALL THE SITE
-	
-	PackageSite
-	
-	echo "Default WP admin credentials are user $admin_user with email address $admin_email with pass $admin_password..."
-	
-	echo "Getting ready to build site $appdomain for application $appname for user ID $newuserID on PHP version $php ..."
-
-	serverpilot apps create $appname $newuserID $php '["'$appdomain'","www.'$appdomain'"]' '{"site_title":"'$appname'","admin_user":"'$admin_user'","admin_password":"'$admin_password'","admin_email":"'$admin_email'"}'
-
-	echo "Waiting for remote site build to complete..." #Add error checking here by routing that ^^^ output to a variable and checking it
-	
-	sleep 5
-  
-	scp $sitepack root@$remote_IP:/srv/users/$currentuser/apps/$appname/primemover-$appname-migration-file.gz
-	
-	sleep 1
-  
-	echo "Running remote restoration process..."
-	
-	if [[ $run == "1" ]]
-	then
-		ssh root@$remote_IP "sleep 3 && wget https://www.dropbox.com/s/1wpxv8kr9bfqz8i/primemover.sh && mv primemover.sh /usr/local/bin/primemover && chmod +x /usr/local/bin/primemover && sleep 1 && tar -xzf /srv/users/$currentuser/apps/$appname/primemover-$appname-migration-file.gz -C /srv/users/$currentuser/apps/$appname/public/ --overwrite && cd /srv/users/$currentuser/apps/$appname/public && echo $finaldomain > source.domain && primemover restore" < /dev/null
-	else
-		ssh root@$remote_IP "sleep 3 && wget https://www.dropbox.com/s/1wpxv8kr9bfqz8i/primemover.sh && mv primemover.sh /usr/local/bin/primemover && chmod +x /usr/local/bin/primemover && sleep 1 && tar -xzf /srv/users/$currentuser/apps/$appname/primemover-$appname-migration-file.gz -C /srv/users/$currentuser/apps/$appname/public/ --overwrite && cd /srv/users/$currentuser/apps/$appname/public && echo $finaldomain > source.domain && primemover restore" < /dev/null
-	fi
-	
-	sleep 1 
-	
-	echo "Remote restoration done... right?"
-
-}
-
-GetSPApps() {
-
-	echo "These are all of the local apps we'll be moving..."
-	
-	echo ""
-	
-	cat /var/tmp/primemover/source-applications.txt
-
-	sysuserCOL=$(awk -v name='sysuserid' '{for (i=1;i<=NF;i++) if ($i==name) print i; exit}' /var/tmp/primemover/source-applications.txt)
-
-	runtimeCOL=$(awk -v name='runtime' '{for (i=1;i<=NF;i++) if ($i==name) print i; exit}' /var/tmp/primemover/source-applications.txt)
-
-	appnameCOL=$(awk -v name='name' '{for (i=1;i<=NF;i++) if ($i==name) print i; exit}' /var/tmp/primemover/source-applications.txt)
-
-	serveridCOL=$(awk -v name='serverid' '{for (i=1;i<=NF;i++) if ($i==name) print i; exit}' /var/tmp/primemover/source-applications.txt)
-
-	datecreatedCOL=$(awk -v name='name' '{for (i=1;i<=NF;i++) if ($i==name) print i; exit}' /var/tmp/primemover/source-applications.txt)
-
-	appidCOL=$(awk -v name='id' '{for (i=1;i<=NF;i++) if ($i==name) print i; exit}' /var/tmp/primemover/source-applications.txt)
-
-}
-
-PickTargetSP() {
-	
-	serverpilot servers > /var/tmp/primemover/server-list.txt
-
-	echo "Here's our raw SP Server details for all connected nodes..."
-
-	cat /var/tmp/primemover/server-list.txt
-
-	serverCOL=$(awk -v name='name' '{for (i=1;i<=NF;i++) if ($i==name) print i; exit}' /var/tmp/primemover/server-list.txt)
-	#echo "Server Column is located: Column $serverCOL..."
-
-	ipaddressCOL=$(awk -v name='lastaddress' '{for (i=1;i<=NF;i++) if ($i==name) print i; exit}' /var/tmp/primemover/server-list.txt)
-	#echo "IP Address Column is located: Column $ipaddressCOL..."
-	
-	idCOL=$(awk -v name='id' '{for (i=1;i<=NF;i++) if ($i==name) print i; exit}' /var/tmp/primemover/server-list.txt)
-	#echo "ID Column is located: Column $idCOL..."
-
-	awk -v col=name 'NR==1{for(i=1;i<=NF;i++){if($i==col){c=i;break}} print $c} NR>1{print $c}' /var/tmp/primemover/server-list.txt > /var/tmp/primemover/server-names.txt
-
-	awk -v col=lastaddress 'NR==1{for(i=1;i<=NF;i++){if($i==col){c=i;break}} print $c} NR>1{print $c}' /var/tmp/primemover/server-list.txt > /var/tmp/primemover/server-ips.txt
-
-	awk -v col=id 'NR==1{for(i=1;i<=NF;i++){if($i==col){c=i;break}} print $c} NR>1{print $c}' /var/tmp/primemover/server-list.txt > /var/tmp/primemover/server-ids.txt
-	
-	echo ""	
-	echo "Please keep in mind: THIS CAN POTENTIALLY BE DESTRUCTIVE!!!"
-	echo ""
-	echo "###########################################################"
-	echo "########  Beginning Migration and Provisioning... #########"
-	echo "########      Here are your available Servers     #########"
-	echo "###########################################################"
-	echo ""
-	rownumber=0
-	cp /var/tmp/primemover/server-names.txt /var/tmp/primemover/server-names.tmp
-	sed -i -e "1d" /var/tmp/primemover/server-names.tmp
-	sed -i -e "1d" /var/tmp/primemover/server-ips.txt 
-	sed -i -e "1d" /var/tmp/primemover/server-ids.txt
-	while IFS=" " read -r entrydetail
-	do
-		rownumber=$((rownumber+1))
-		currentIP=$(cat /var/tmp/primemover/server-ips.txt | awk '{print $"$ipaddressCOL"; exit}')
-		currentID=$(cat /var/tmp/primemover/server-ids.txt | awk '{print $"$idCOL"; exit}')
-		if [[ $currentIP == $ipaddress ]]
-		then 
-			
-			#Don't display this machine... it's obviously the source. 
-			sourcerow=$((rownumber+1))
-			sourceserver=$entrydetail
-			sourceID=$currentID
-			sourceIP=$currentIP
-			
-		else
-			
-			echo "Server #$rownumber ... Named: $entrydetail ...	with IP Address of $currentIP"
-		
-		fi
-		
-		sed -i -e "1d" /var/tmp/primemover/server-ips.txt 
-
-	done < "/var/tmp/primemover/server-names.tmp"
-	echo ""
-	echo "Enter Target Server By Number..."
-	read targetServer
-
-	#targetServer=$((targetServer+1)) #Increment the server line number by 1 to accomodate the heading line within the source output
-
-	serveridsource=$(cat /var/tmp/primemover/server-ids.txt)
-
-	servernames=$(cat /var/tmp/primemover/server-names.txt)
-
-	targetID=$(echo "$serveridsource" | sed -n "$targetServer"p)
-	remote_IP=$(serverpilot find servers id=$targetID lastaddress)
-	echo ""
-	echo ""
-	echo "The target server has an ID of... $targetID... with IP Address $remote_IP"
-	echo ""
-	echo "The source server has an ID of... $sourceID... with IP Address $sourceIP"
-	echo ""
-	echo "These are all of the Source Applications on $sourceserver..."
-	echo ""
-	
-	serverpilot find apps serverid=$(serverpilot find servers name=$sourceserver id) > /var/tmp/primemover/source-applications.txt
-	
-	GetSPApps
-
-	# echo "systemuserid Column: $sysuserCOL - runtime Column: $runtimeCOL - AppName Column: $appnameCOL - ServerID Column: $serveridCOL - Date Column: $datecreatedCOL - AppID Column is $appidCOL"
-
-	echo ""
-	echo "To begin initializing ALL apps press ENTER... NOTE: User passwords will be reset on target node!"
-
-	read desiredapps
-
-}
-
-SPtoSP() {
-	
-	# The intention here is to move sites from a ServerPilot node to another ServerPilot node
-	
-	PickTargetSP
-
-	if [ -z "$desiredapps" ]
-	then
-		
-		sed '1d' /var/tmp/primemover/source-applications.txt > /var/tmp/primemover/tmpfile; mv /var/tmp/primemover/tmpfile /var/tmp/primemover/source-applications.txt
-		echo "Copying ServerPilot Sites..."
-		run=0
-		while IFS=" " read -r word1 word2 word3 word4 word5 word6
-		do
-		  
-		  	((run++))
-			
-			GetSPUserAppDetails
-		  
-			cd /srv/users/$currentuser/apps/$appname/public
-		  
-			if ! $(wp core is-installed --allow-root); 
-			then
-		  	  
-				echo "This is not a valid WordPress install, skipping this app!"
-
-			else
-			  
-				echo "Proceeding..."
-			  
-				SingleSPDomain
-			  
-				echo "The Final Domain for this application is $finaldomain"
-				
-				appdomain=$finaldomain
-			  
-				PushToSP
-		
-			fi
-		
-		done < "/var/tmp/primemover/source-applications.txt"
-		
-	fi
-}
-
-MakeSPUser() {
-	
-
-	echo "Creating New System User $currentuser on Target Server $targetserver..."
-	
-	serverpilot sysusers create $targetserver $currentuser
-	serverpilot find sysusers serverid=$SPRemoteIP > /var/tmp/primemover/new-server-users.txt
-	sed -r -n -e /$currentuser/p /var/tmp/primemover/new-server-users.txt > /var/tmp/primemover/new-user-details.txt
-
-  	newuserIDCOL=$(awk -v name='id' '{for (i=1;i<=NF;i++) if ($i==name) print i; exit}' /var/tmp/primemover/new-server-users.txt)
-  	#echo "New User ID Column is $newuserIDCOL"
-
-	if [[ $newuserIDCOL -eq 1 ]] 
-	then
-		newuserID=$(awk '{print $1}' /var/tmp/primemover/new-user-details.txt)
-	elif [[ $newuserIDCOL -eq 2 ]]
-	then
-		newuserID=$(awk '{print $2}' /var/tmp/primemover/new-user-details.txt)
-	else
-		newuserID=$(awk '{print $3}' /var/tmp/primemover/new-user-details.txt)
-	fi
-
-	randpass=$(openssl rand -base64 12)
-	echo "New User $currentuser on Server $targetserver has ID $newuserID"
-	serverpilot sysusers update $newuserID password $randpass
-	echo "... and now has new random password $randpass"
-
-}
-
-BuildSPSite() {
-	
-	#MEH... This is gonna go.
-	
-	serverpilot apps create $appname $newuserID $php '["'$appdomain'","www.'$appdomain'"]' '{"site_title":"'$appname'","admin_user":"'$admin_user'","admin_password":"'$admin_password'","admin_email":"'$admin_email'"}'
-	
-}
-
-RCtoSP() {
-	
-	echo "Confirming that we have the ServerPilot shell tools..."
-	ServerPilotShell
-	
-	echo "Getting all local RunCloud site domains..."
-	rcDomains
-	
-	echo ""
-	echo "Are we moving all of these sites to the same server? Please enter YES or NO..."
-	
-	read SameSPforAll < /dev/tty
-	
-	if [[ $SameSPforAll == "YES" ]] || [[ $SameSPforAll == "yes" ]] || [[ $SameSPforAll == "Yes" ]] || [[ $SameSPforAll == "Y" ]] || [[ $SameSPforAll == "y" ]]
-	then
-		SameServer="yes"
-		
-		echo "What is the remote IP of the target ServerPilot server?"
-		
-		read targetserver < /dev/tty
-		
-		#remote_IP="$targetserver"
-		
-		DoSSH $targetserver
-		
-	else
-		echo "We'll gather a different IP address for each site during the migration..."
-	fi
-		
-	
-	while read -r appname site_to_clone username rootfolder count 
-	do
-	    
-		echo "Starting with site $site_to_clone from $rootfolder..."
-		
-		dots=$(echo "$site_to_clone" | awk -F. '{ print NF - 1 }')
-			
-		if [[ $site_to_clone == "staging."* ]] && [[ $dots -ge 2 ]]
-		then
-			echo "This is a staging site..."
-			ShipOnly
-			
-			# NEED WORK HERE!!!
-			
-		elif [[ $site_to_clone == "canary."* ]] && [[ $dots -ge 2 ]]
-		then
-			echo "This is a UpdateSafely site, skipping..."
-		else
-			
-			# FIND PHP HERE!!!
-			
-			if [ -f "/etc/php56rc/fpm.d/$appname.conf" ]
-			then
-				echo "PHP56RC file found... setting PHP to verison 5.6"
-				php="php5.6"
-			elif [ -f "/etc/php70rc/fpm.d/$appname.conf" ]
-			then
-				echo "PHP70RC file found... setting PHP to verison 7.0"
-				php="php7.0"
-			elif [ -f "/etc/php71rc/fpm.d/$appname.conf" ]
-			then
-				echo "PHP71RC file found... setting PHP to verison 7.1"
-				php="php7.1"
-			else
-				echo "No PHP file found... defaulting to PHP7.0"
-				php="php7.0"
-			fi
-			
-			if [[ $SameServer == "yes" ]]
-			then
-				echo "We're using the same IP address $targetserver for all sites..."
-			else
-				echo "What is the remote IP of the target ServerPilot server for site $site_to_clone?"
-				
-				echo "You'll need the root password for the remote ServerPilot system and root password login access will need to be ON."
-			
-				read targetserver < /dev/tty
-				
-				#remote_IP="$targetserver"
-		
-				DoSSH $targetserver
-				
-			fi
-			
-			currentuser=$username
-			
-			if [[ $currentuser = "runcloud" ]]
-			then
-				echo "Current user is runcloud, switching to serverpilot..."
-				currentuser=serverpilot
-			else
-				echo "We'll need to build this user $currentuser on the remote ServerPilot system..."
-			fi
-			
-			#Make sure we don't have any underscores...
-			echo $appname > tempfile
-			appname=$(sed 's/\_/-/g' tempfile)
-			rm tempfile
-			
-			appdomain=$site_to_clone
-			
-			PushToSP
-			
-			sleep 1
-			
-			echo "Running remote restoration process..."
-		
-			
-		fi
-		
-		#echo "Getting next site..."
-				
-	done <"/var/tmp/primemover.domains.tmp2"
-	
-	echo "All sites processed!"
-
-}
 
 StartDomainLogging() {
 	
@@ -656,528 +384,75 @@ StartDomainLogging() {
 	
 }
 
-SingleRCDomain() {
-	
-	sourcedomain=$(awk '/server_name/,/;/' /etc/nginx-rc/conf.d/$appname.d/main.conf)
-	sourcedomain=$(echo "$sourcedomain" | sed 's/\S*\_name\S*//g')
-	sourcedomain=$(echo "${sourcedomain//;}") # Drop trailing semicolon
-	sourcedomain2=$(echo "$sourcedomain" | sed 's/\S*\www\S*//g')
-	
-	rootfolder=$(awk '/root/,/;/' /etc/nginx-rc/conf.d/$appname.d/main.conf) # Grab root folder location
-	rootfolder=$(echo $rootfolder | awk '{print $2;}')
-	rootfolder=$(echo "${rootfolder//;}") # Drop trailing semicolon
-	
-	if [ ${#sourcedomain2} -lt 4 ]
-	then
-		finaldomain=$sourcedomain
-	else
-		finaldomain=$sourcedomain2
-	fi
-	
-	if [ ${#finaldomain} -lt 3 ]
-	then
-		
-		printf '%-20s %-40s %-20s %-30s %-30s\n' $appname "NO DOMAIN!!!" "UNKNOWN" "$rootfolder   ****SKIPPING****"
-	
-	else
-		if [ -d $rootfolder ]
-		then
-			cd $rootfolder
-			cd ../..
-			username=$(basename $PWD)
-
-			domaincount=$(echo $finaldomain | wc -w)
-
-			if [ $domaincount == "1" ]
-			then
-				grid=work
-			else
-				#echo "This site has more than one domain! We're only able to process the first URL..."
-				finaldomain=$(echo $finaldomain | awk '{print $1;}')
-			fi
-
-			finaldomain=$(echo "$finaldomain" | sed "s/ //g")
-
-			dots=$(echo "$finaldomain" | awk -F. '{ print NF - 1 }')
-
-			if [ $dots -ge 2 ]
-			then
-				
-				if [[ $finaldomain == "staging."* ]]
-				then
-					if [[ $restore == "yes" ]]
-					then
-						echo "Final domain for this site: $finaldomain"
-					else
-						printf '%-20s %-40s %-20s %-30s %-30s\n' $appname "$finaldomain (STAGING)" $username $rootfolder
-					fi
-				else
-					if [[ $restore == "yes" ]]
-					then
-						echo "Final domain for this site: $finaldomain"
-					else
-						printf '%-20s %-40s %-20s %-30s %-30s\n' $appname "$finaldomain (SUBDOMAIN)" $username $rootfolder
-					fi
-				fi
-			else
-				if [[ $restore == "yes" ]]
-				then
-					echo "Final domain for this site: $finaldomain"
-				else
-					printf '%-20s %-40s %-20s %-30s %-30s\n' "$appname" $finaldomain $username $rootfolder
-				fi
-			fi
-		
-			echo "$appname $finaldomain $username $rootfolder ${#finaldomain}" >> /var/tmp/primemover.domains.tmp
-		
-		else
-			printf '%-20s %-40s %-20s %-30s %-30s\n' "$appname" $finaldomain "UNKNOWN!!!" "SITE ROOT FOLDER DAMAGED OR MISSING!   ****SKIPPING****"
-		fi
-	fi
-	
-}
-
-rcDomains() {
-	
-	search_dir="/etc/nginx-rc/conf.d"
-	
-	StartDomainLogging
-
-	for entry in "$search_dir"/*
-	do
-	
-		if [[ $entry == *".conf" ]]
-		then 
-			# Skipping app .conf file...
-			grid=work
-		else
-			#echo "Entry is $entry..."
-			appname=$(basename $entry)
-			appname=$(echo "${appname//.d}")
-			SingleRCDomain
-		fi
-	done
-
-	echo "************************************************************************************************************************"
-	echo ""
-	echo ""
-	echo "PLEASE CONFIRM THIS LIST OF SITES LOOKS CORRECT... PRESS CTRL-Z to CANCEL if there is an error!!!"
-	echo ""
-	echo ""
-	read -t 10 -n 1 -s -r -p "Press any key to confirm or wait ten seconds..." ;
-	echo ""
-
-sort -k5 -n /var/tmp/primemover.domains.tmp > /var/tmp/primemover.domains.tmp2
-
-}
-
-SingleSPDomain() {
-	
-	sourcedomain=$(awk '/server_name/,/;/' /etc/nginx-sp/vhosts.d/$appname.conf)
-	sourcedomain=$(echo "$sourcedomain" | sed '/server_name/d')
-	sourcedomain=$(echo "$sourcedomain" | sed '/server-/d')
-	sourcedomain=$(echo "$sourcedomain" | sed '/;/d')
-	sourcedomain=$(echo "$sourcedomain" | awk '!a[$0]++')
-	sourcedomain=$(echo "$sourcedomain" | sed "s/ //g")
-	sourcedomain2=$(echo "$sourcedomain" | sed '/www./d')
-
-	rootfolder=$(awk '/root/,/;/' /etc/nginx-sp/vhosts.d/$appname.conf) # Grab root folder location
-	rootfolder=$(echo "${rootfolder//;}") # Drop trailing semicolon
-	rootfolder=$(echo "${rootfolder//root }") # Drop root descriptor
-	
-	if [ ${#sourcedomain2} -lt 4 ]
-	then
-		finaldomain=$sourcedomain
-	else
-		finaldomain=$sourcedomain2
-	fi
-	
-	if [ ${#finaldomain} -lt 3 ]
-	then
-		
-		printf '%-20s %-40s %-20s %-30s %-30s\n' $appname "NO DOMAIN!!!" "UNKNOWN" "$rootfolder   ****SKIPPING****"
-	
-	else
-		if [ -d $rootfolder ]
-		then
-			cd $rootfolder
-			cd ../../..
-			username=$(basename $PWD)
-
-			domaincount=$(echo $finaldomain | wc -w)
-
-			if [ $domaincount == "1" ]
-			then
-				grid=work
-			else
-				#echo "This site has more than one domain! We're only able to process the first URL..."
-				finaldomain=$(echo $finaldomain | awk '{print $1;}')
-			fi
-
-			finaldomain=$(echo "$finaldomain" | sed "s/ //g")
-
-			dots=$(echo "$finaldomain" | awk -F. '{ print NF - 1 }')
-
-			if [ $dots -ge 2 ]
-			then
-				if [[ $finaldomain == "staging."* ]]
-				then
-					if [[ $restore == "yes" ]]
-					then
-						echo "Final domain for this site: $finaldomain"
-					else
-						printf '%-20s %-40s %-20s %-30s %-30s\n' $appname "$finaldomain (STAGING)" $username $rootfolder
-					fi
-				else
-					if [[ $restore == "yes" ]]
-					then
-						echo "Final domain for this site: $finaldomain"
-					else
-						printf '%-20s %-40s %-20s %-30s %-30s\n' $appname "$finaldomain (SUBDOMAIN)" $username $rootfolder
-					fi
-				fi
-			else
-				if [[ $restore == "yes" ]]
-				then
-					echo "Final domain for this site: $finaldomain"
-				else
-					printf '%-20s %-40s %-20s %-30s %-30s\n' "$appname" $finaldomain $username $rootfolder
-				fi
-			fi
-		
-			echo "$appname $finaldomain $username $rootfolder ${#finaldomain}" >> /var/tmp/primemover.domains.tmp
-		
-		else
-			printf '%-20s %-40s %-20s %-30s %-30s\n' "$appname" $finaldomain "UNKNOWN!!!" "SITE ROOT FOLDER DAMAGED OR MISSING!   ****SKIPPING****"
-		fi
-	fi
-	
-}
-
-spDomains() {
-	
-	search_dir="/etc/nginx-sp/vhosts.d"
-
-	StartDomainLogging
-
-	for entry in "$search_dir"/*
-	do
-	
-		if [[ $entry != *".conf" ]]
-		then 
-			grid=work
-		else
-			appname=$(basename $entry)
-			appname=$(echo "${appname//.conf}")
-			SingleSPDomain
-		fi
-	done
-
-	echo "************************************************************************************************************************"
-	echo ""
-	echo ""
-	echo "PLEASE CONFIRM THIS LIST OF SITES LOOKS CORRECT... PRESS CTRL-Z to CANCEL if there is an error!!!"
-	echo ""
-	echo ""
-	read -t 10 -n 1 -s -r -p "Press any key to confirm or wait ten seconds..." ;
-	echo ""
 
 
-sort -k5 -n /var/tmp/primemover.domains.tmp > /var/tmp/primemover.domains.tmp2
-
-}
-
-cpDomains() {
-	
-	search_dir="/home"
-
-	StartDomainLogging
-
-	for entry in "$search_dir"/*
-	do
-	
-		if [[ -d "$entry"/etc ]]
-		then 
-			cd $entry/etc/*/
-			appname=$(basename $PWD)
-			
-			SingleCPDomain
-		else
-			echo "This doesn't appear to be a live Apache site..."
-		fi
-	done
-
-	echo "************************************************************************************************************************"
-	echo ""
-	echo ""
-	echo "PLEASE CONFIRM THIS LIST OF SITES LOOKS CORRECT... PRESS CTRL-Z to CANCEL if there is an error!!!"
-	echo ""
-	echo ""
-	read -t 10 -n 1 -s -r -p "Press any key to confirm or wait ten seconds..." ;
-	echo ""
 
 
-sort -k5 -n /var/tmp/primemover.domains.tmp > /var/tmp/primemover.domains.tmp2
-
-}
-
-SingleCPDomain() {
-	
-	sourcedomain="$appname"
-
-	rootfolder="$entry/public_html/" # Grab root folder location
-	
-	finaldomain="$appname"
-	
-	if [ ${#finaldomain} -lt 3 ]
-	then
-		
-		printf '%-20s %-40s %-20s %-30s %-30s\n' $appname "NO DOMAIN!!!" "UNKNOWN" "$rootfolder   ****SKIPPING****"
-	
-	else
-		if [ -d $rootfolder ]
-		then
-			cd $rootfolder
-			cd ..
-			username=$(basename $PWD)
-
-			dots=$(echo "$finaldomain" | awk -F. '{ print NF - 1 }')
-
-			if [ $dots -ge 2 ]
-			then
-				if [[ $finaldomain == "staging."* ]]
-				then
-					printf '%-20s %-40s %-20s %-30s %-30s\n' $appname "$finaldomain (STAGING)" $username $rootfolder
-				else
-					printf '%-20s %-40s %-20s %-30s %-30s\n' $appname "$finaldomain (SUBDOMAIN)" $username $rootfolder
-				fi
-			else
-				printf '%-20s %-40s %-20s %-30s %-30s\n' "$appname" $finaldomain $username $rootfolder
-			fi
-		
-			echo "$appname $finaldomain $username $rootfolder ${#finaldomain}" >> /var/tmp/primemover.domains.tmp
-		
-		else
-			printf '%-20s %-40s %-20s %-30s %-30s\n' "$appname" $finaldomain "UNKNOWN!!!" "SITE ROOT FOLDER DAMAGED OR MISSING!   ****SKIPPING****"
-		fi
-	fi
-	
-}
-
-SingleGPDomain() {
-	
-	sourcedomain=$(awk '/server_name/,/;/' /etc/nginx/sites-available/$appname)
-	sourcedomain=$(echo "${sourcedomain//;}") # Drop trailing semicolon
-	finaldomain=$(echo $sourcedomain | awk '{ $1=""; print}')
-	domaincount=$(echo $finaldomain | wc -w)
-
-	if [ $domaincount == "1" ]
-	then
-		grid=work
-	else
-		#echo "This site has more than one domain! We're only able to process the first URL..."
-		finaldomain=$(echo $finaldomain | awk '{print $1;}')
-	fi
-
-	rootfolder="/var/www/$appname/htdocs"
-	username="www-data"
-
-	if [ ${#finaldomain} -lt 3 ]
-	then
-	
-		printf '%-20s %-40s %-20s %-30s %-30s\n' $appname "NO DOMAIN!!!" "UNKNOWN" "$rootfolder   ****SKIPPING****"
-
-	else
-		if [ -d $rootfolder ]
-		then
-		
-			domaincount=$(echo $finaldomain | wc -w)
-
-			if [ $domaincount == "1" ]
-			then
-				grid=work
-			else
-				#echo "This site has more than one domain! We're only able to process the first URL..."
-				finaldomain=$(echo $finaldomain | awk '{print $1;}')
-			fi
-
-			finaldomain=$(echo "$finaldomain" | sed "s/ //g")
-
-			dots=$(echo "$finaldomain" | awk -F. '{ print NF - 1 }')
-
-			if [ $dots -ge 2 ]
-			then
-				if [[ $finaldomain == "staging."* ]]
-				then
-					if [[ $restore == "yes" ]]
-					then
-						echo "Final domain for this site: $finaldomain"
-					else
-						printf '%-20s %-40s %-20s %-30s %-30s\n' $appname "$finaldomain (STAGING)" $username $rootfolder
-					fi
-				else
-					if [[ $restore == "yes" ]]
-					then
-						echo "Final domain for this site: $finaldomain"
-					else
-						printf '%-20s %-40s %-20s %-30s %-30s\n' $appname "$finaldomain (SUBDOMAIN)" $username $rootfolder
-					fi
-				fi
-			else
-				if [[ $restore == "yes" ]]
-				then
-					echo "Final domain for this site: $finaldomain"
-				else
-					printf '%-20s %-40s %-20s %-30s %-30s\n' "$appname" $finaldomain $username $rootfolder
-				fi
-			fi
-	
-			echo "$appname $finaldomain $username $rootfolder ${#finaldomain}" >> /var/tmp/primemover.domains.tmp
-	
-		else
-			printf '%-20s %-40s %-20s %-30s %-30s\n' "$appname" $finaldomain "UNKNOWN!!!" "SITE ROOT FOLDER DAMAGED OR MISSING!   ****SKIPPING****"
-		fi
-	fi	
-	
-}
-
-gpDomains() {
-	
-	search_dir="/etc/nginx/sites-available"
-
-	StartDomainLogging
-
-	for entry in "$search_dir"/*
-	do
-		#echo "Entry is $entry..."
-		appname=$(basename $entry)
-		#echo "Application located: $appname..."
-		if [ $appname == "22222" ] || [ $appname == "default" ]
-		then
-			grid=work
-		else
-			SingleGPDomain
-		fi
-		
-	done
-
-	echo "************************************************************************************************************************"
-	echo ""
-	echo ""
-	echo "PLEASE CONFIRM THIS LIST OF SITES LOOKS CORRECT... PRESS CTRL-Z to CANCEL if there is an error!!!"
-	echo ""
-	echo ""
-	read -t 10 -n 1 -s -r -p "Press any key to confirm or wait ten seconds..." ;
-	echo ""
 
 
-sort -k5 -n /var/tmp/primemover.domains.tmp > /var/tmp/primemover.domains.tmp2
 
-}
+
+
+
+
+
+
+
+
 
 # Build required site(s) on remote GridPane server 
 # Currently works only with GridPane... cool your jets, I'm working on it.
 
-MakeSiteonRemote() {
-	
-	if [ "$y" = "1" ]
-	then
-		echo "An error was detected during a previous function, skipping the remote site build step for this site..."
-		return 1
-	fi
-	
-	if ssh -n root@$remote_IP [ -d /var/www/$site_to_clone/htdocs/wp-content/plugins/nginx-helper ] 
-	then
-		echo ""
-		echo "****************************************************************************"
-		echo "***** SITE ALREADY EXISTINGS ON REMOTE - PROCEDING WILL BE DESTRUCTIVE *****"
-		echo "****************************************************************************"
-		echo ""
-		echo "You must press Y (Case Sensitive) to Proceed"		
-		echo "Otherwise in ten seconds this site migration will be automatically halted..."
-		read -t 10 -n 1 -s -r -p "Press Y to continue, anything else will halt this migration!" < /dev/tty
-		
-		if [[ $REPLY =~ ^[Y]$ ]]
-		then
-		    echo "Proceeding with potentially destructive migration!!!"
-			return 0
-		fi
-		
-		exit 187;
-		
-	fi
 
-	if [ $envir == "GP" ]
-	then
-		echo "Checking for staging and canary sites..."
-		if [[ -d "/var/www/staging.$site_to_clone"  && -d "/var/www/canary.$site_to_clone" ]]
-		then
-		
-			echo "Site $site_to_clone has staging and updates, building three remote sites on $remote_IP..."
-		
-			gpcurl=$(curl -d '{"server_ip":"'$remote_IP'", "source_ip":"'$remote_IP'", "url":"'$site_to_clone'", "checkedOptions":["wpfc","php7"], "checkedAdvancedOptions":["staging", "canary"]}' -H "Content-Type: application/json" -X POST https://my.gridpane.com/api/add-site?api_token=$gridpanetoken 2>&1)
-			
-	
-		elif [ -d "/var/www/staging.$site_to_clone" ]
-		then
-		
-			echo "Site $site_to_clone has a staging area, building two remote sites on $remote_IP..."
-		
-			gpcurl=$(curl -d '{"server_ip":"'$remote_IP'", "source_ip":"'$remote_IP'", "url":"'$site_to_clone'", "checkedOptions":["wpfc","php7"], "checkedAdvancedOptions":["staging"]}' -H "Content-Type: application/json" -X POST https://my.gridpane.com/api/add-site?api_token=$gridpanetoken 2>&1)
-			
-		elif [ -d "/var/www/canary.$site_to_clone" ]
-		then
-		
-			echo "Site $site_to_clone has automatic updates, building two remote sites on $remote_IP..."
-		
-			gpcurl=$(curl -d '{"server_ip":"'$remote_IP'", "source_ip":"'$remote_IP'", "url":"'$site_to_clone'", "checkedOptions":["wpfc","php7"], "checkedAdvancedOptions":["canary"]}' -H "Content-Type: application/json" -X POST https://my.gridpane.com/api/add-site?api_token=$gridpanetoken 2>&1)
-			
-		else
-		
-			echo "Site $site_to_clone has no staging or updates, building one remote site on $remote_IP..."
-		
-			gpcurl=$(curl -d '{"server_ip":"'$remote_IP'",  "source_ip":"'$remote_IP'", "url":"'$site_to_clone'", "checkedOptions":["wpfc", "php7"]}' -H "Content-Type: application/json" -X POST https://my.gridpane.com/api/add-site?api_token=$gridpanetoken 2>&1)
-			
-		fi
-	else
-		echo "Building site $site_to_clone with staging and canary updates on remote GridPane server $remote_IP..."
-		
-		gpcurl=$(curl -d '{"server_ip":"'$remote_IP'", "source_ip":"'$remote_IP'", "url":"'$site_to_clone'", "checkedOptions":["wpfc","php7"], "checkedAdvancedOptions":["staging", "canary"]}' -H "Content-Type: application/json" -X POST https://my.gridpane.com/api/add-site?api_token=$gridpanetoken 2>&1)
-	fi
-	
-	echo "Waiting on remote server build..."
-	sleep 3
-
-}
 
 DBExport() {
-	
+
 	if [ "$y" = "1" ]
 	then
-		echo "An error was detected during a previous function, skipping the site packaging step for this site..."
+		HandleError "Previous function error detected, skipping database export" "${site_to_clone:-${appname}}" 0
 		return 1
 	fi
-	
+
+	LogMessage "Exporting database for ${site_to_clone:-${appname}}..."
 	echo "Exporting Database..."
+
 	export=$(wp db export database.sql --allow-root 2>&1)
-	
-	if [[ $export == *"PHP Parse error"* ]]
+	export_status=$?
+
+	if [[ $export == *"PHP Parse error"* ]] || [ $export_status -ne 0 ]
 	then
+		LogMessage "WP-CLI export failed, attempting manual mysqldump..."
 		echo "We have a config problem and WP-CLI can't run - attempting manual mysqldump..."
+
 		WPDBNAME=`cat wp-config.php | grep DB_NAME | cut -d \' -f 4`
 		WPDBUSER=`cat wp-config.php | grep DB_USER | cut -d \' -f 4`
 		WPDBPASS=`cat wp-config.php | grep DB_PASSWORD | cut -d \' -f 4`
-		mysqldump -u$WPDBUSER -p$WPDBPASS $WPDBNAME > database.sql
-		
+
+		if [ -z "$WPDBNAME" ] || [ -z "$WPDBUSER" ]; then
+			HandleError "Cannot extract database credentials from wp-config.php" "${site_to_clone:-${appname}}"
+			return 1
+		fi
+
+		mysqldump -u$WPDBUSER -p$WPDBPASS $WPDBNAME > database.sql 2>&1
+		mysqldump_status=$?
+
+		if [ $mysqldump_status -ne 0 ]; then
+			HandleError "mysqldump failed with exit code $mysqldump_status" "${site_to_clone:-${appname}}"
+			return 1
+		fi
+
 	else
-		echo "Automated DB export appear to throw any errors, double checking..."
+		LogMessage "WP-CLI database export completed successfully"
+		echo "Automated DB export completed successfully..."
 	fi
-	
-	if [ -f database.sql ]
+
+	if [ -f database.sql ] && [ -s database.sql ]
 	then
-		echo "DB Exported successfully..."
+		local db_size=$(du -h database.sql | cut -f1)
+		LogMessage "Database exported successfully (Size: $db_size)"
+		echo "DB Exported successfully... (Size: $db_size)"
 	else
-		echo "Database failed to export through either method... this site will fail!!!"
+		HandleError "Database file missing or empty after export" "${site_to_clone:-${appname}}"
 		return 1
 	fi
 
@@ -1429,61 +704,7 @@ CoreSiteLoop() {
 	
 }
 
-PushToRC() {
-	
-	echo "What is the IP address of your target RunCloud Server?"
-	read targetserver < /dev/tty
-	
-	echo "You'll need to have a root password for the remote RunCloud."
-	
-	echo "Getting ready to connect to target server..."
-	
-	sleep 1
-	
-	DoSSH "$targetserver"
-	
-	#example... 45.63.75.240
-	
-	echo "What is the remote path for this site on your target RunCloud Server?"
-	read RCRemotePath < /dev/tty
-	
-	RCappname=$(basename $RCRemotePath)
-	
-	RCusername=$(dirname $RCRemotePath)
-	
-	RCusername=$(dirname $RCusername)
-	
-	RCusername=$(basename $RCusername)
-	
-	#example... /home/runcloud/webapps/primemover-test
-	
-	echo "Packaging up site..."
-	
-	#TARBALL THE SITE
-	
-	PackageSite
-	
-	sleep 2
-	
-	echo "Copying to remote RunCloud Server..."
-  
-	scp /srv/users/$username/apps/$appname/primemover-$appname-migration-file.gz root@$remote_IP:/home/$RCusername/webapps/$RCappname/primemover-$RCappname-migration-file.gz
-	
-	sleep 1
-  
-	echo "Running remote restoration process..."
-	
-	if [[ $run == "1" ]]
-	then
-		ssh root@$remote_IP "sleep 3 && wget https://www.dropbox.com/s/1wpxv8kr9bfqz8i/primemover.sh && mv primemover.sh /usr/local/bin/primemover && chmod +x /usr/local/bin/primemover && sleep 1 && tar -xzf /home/$RCusername/webapps/$RCappname/primemover-$RCappname-migration-file.gz -C /home/$RCusername/webapps/$RCappname/ --overwrite && cd /home/$RCusername/webapps/$RCappname/ && echo $finaldomain > source.domain && primemover restore" < /dev/null
-	else
-		#ssh root@$remote_IP "sleep 3 && tar -xzf /home/$RCusername/webapps/$RCappname/primemover-$RCappname-migration-file.gz -C /home/$RCusername/webapps/$RCappname/ --overwrite && cd /home/$RCusername/webapps/$RCappname/ && primemover restore" < /dev/null
-		ssh root@$remote_IP "sleep 3 && wget https://www.dropbox.com/s/1wpxv8kr9bfqz8i/primemover.sh && mv primemover.sh /usr/local/bin/primemover && chmod +x /usr/local/bin/primemover && sleep 1 && tar -xzf /home/$RCusername/webapps/$RCappname/primemover-$RCappname-migration-file.gz -C /home/$RCusername/webapps/$RCappname/ --overwrite && cd /home/$RCusername/webapps/$RCappname/ && echo $finaldomain > source.domain && primemover restore" < /dev/null
-	fi
-	
-	sleep 1
 
-}
 
 # Secure Copy current packaged site to new server and restore
 # All of this is only going to work moving things into a GridPane server...
@@ -1524,60 +745,7 @@ DoMigrate() {
 
 }
 
-SPtoRC() {
-	
-	# The intention here is to move sites from a ServerPilot node to a RunCloud node...
-	
-	SourceID=$(serverpilot find servers lastaddress=$ipaddress id)
-	
-	serverpilot find apps serverid=$SourceID > /var/tmp/primemover/source-applications.txt
-	
-	GetSPApps
-	
-	echo ""
-	echo "To begin initializing ALL apps press ENTER... NOTE: Destination sites must already be built inside of RunCloud!!!"
 
-	read desiredapps
-
-	if [ -z "$desiredapps" ]
-	then
-		
-		sed '1d' /var/tmp/primemover/source-applications.txt > /var/tmp/primemover/tmpfile; mv /var/tmp/primemover/tmpfile /var/tmp/primemover/source-applications.txt
-		echo "Copying ServerPilot Sites..."
-		run=0
-		while IFS=" " read -r word1 word2 word3 word4 word5 word6
-		do
-			
-			GetSPUserAppDetails
-		  
-			cd /srv/users/$currentuser/apps/$appname/public
-		  
-			if ! $(wp core is-installed --allow-root); 
-			then
-		  	  
-				echo "This is not a valid WordPress install, skipping this app!"
-
-			else
-				
-				((run++))
-			  
-				echo "Proceeding..."
-			  
-				SingleSPDomain
-			  
-				echo "The Final Domain for this application is $finaldomain"
-				
-				appdomain=$finaldomain
-			  
-				PushToRC
-		
-			fi
-		
-		done < "/var/tmp/primemover/source-applications.txt"
-		
-	fi
-
-}
 
 SimpleSimon() {
 	
@@ -1733,25 +901,9 @@ LoopLocalSites() {
 
 }
 
-SPtoGP() {
-	
-	spDomains
-	
-	$site_to_clone="ALL"
-	
-	DoWork
 
-}
 
-RCtoGP() {
-	
-	rcDomains
-	
-	$site_to_clone="ALL"
-	
-	DoWork
 
-}
 
 GetWPAdmin() {
 	
